@@ -16,6 +16,10 @@ jobs:
       - uses: actions/setup-node@v4.4.0
         with:
           node-version: 24
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run compile
+      - run: git diff --exit-code -- src/app.js src/model.js src/tiles.js src/archive.js
       - run: npm run check
       - run: npm test
       - run: npm run build
