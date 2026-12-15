@@ -118,3 +118,11 @@ test('Tiled export has the finite orthogonal atlas contract and detached tile ar
   t.layers[0].data[0]=24;assert.notEqual(p.layers[0].data[0],24);
   assert.equal(toTiled(p,'custom.png').tilesets[0].image,'custom.png'); assert.throws(()=>validateProject(t));
 });
+
+test('history without an explicit limit and with an invalid limit keeps the default size',()=>{
+  for(const h of [new History(),new History(0),new History(-1),new History(2.5)]){
+    assert.equal(h.limit,80);
+    assert.equal(h.undo(blank()),null);
+    assert.equal(h.redo(blank()),null);
+  }
+});

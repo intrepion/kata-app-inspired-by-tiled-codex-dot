@@ -3,6 +3,7 @@ const os=require('node:os');
 const A=require('node:assert/strict'), fs=require('node:fs'), path=require('node:path'), cp=require('node:child_process'), http=require('node:http');
 const ts=require('typescript'), {createInstrumenter}=require('istanbul-lib-instrument'), C=require('istanbul-lib-coverage'), {chromium}=require('playwright');
 (async()=>{
+process.chdir(path.resolve(__dirname,'../..'));
 const head=cp.execFileSync('git',['rev-parse','HEAD'],{encoding:'utf8'}).trim();
 const qa=fs.mkdtempSync(path.join(os.tmpdir(),'tilehaven-report-'));
 try {
@@ -20,23 +21,24 @@ for(const filename of sourceFiles){
  }
  put(filename.replace(/\.ts$/,'.js'),body);
 }
-for(const file of ['package.json','index.html','styles.css','favicon.svg','app.json','tests/archive.test.mjs','tests/model.test.mjs','tests/browser.html','tests/browser.js'])put(file,fs.readFileSync(file));
+for(const file of ['package.json','index.html','styles.css','favicon.svg','app.json','LICENSE','tests/archive.test.mjs','tests/model.test.mjs','tests/browser.html','tests/browser.js'])put(file,fs.readFileSync(file));
 const merge=C.createCoverageMap({});
 const combine=raw=>{for(const [filename,value] of Object.entries(raw)){A.ok(sourceFiles.includes(filename));for(const k of ['statementMap','fnMap','branchMap'])A.deepEqual(JSON.parse(JSON.stringify(value[k])),JSON.parse(JSON.stringify(layouts[filename][k])));}merge.merge(raw);};
 put('coverage-model.cjs','process.on("exit", () => require("node:fs").writeFileSync('+JSON.stringify(nodeReport)+', JSON.stringify(globalThis.__tilehavenCoverage__)));');
 put('suite.mjs',"await import('./tests/model.test.mjs');await import('./tests/archive.test.mjs');");
 const modelLog=cp.execFileSync(process.execPath,['--require','./coverage-model.cjs','./suite.mjs'],{cwd:stage,encoding:'utf8'});
-A.match(modelLog,/ pass 13\b/); fs.writeFileSync(path.join(qa,'instrumented-model-results.txt'),modelLog);
+const passed=Number(/ pass (\d+)\b/.exec(modelLog)?.[1]);A.ok(passed>=13,'Expected all model regressions to run'); fs.writeFileSync(path.join(qa,'instrumented-model-results.txt'),modelLog);
 combine(JSON.parse(fs.readFileSync(nodeReport,'utf8')));
 put('coverage-server.cjs',[
  'const fs=require("node:fs"), http=require("node:http");',
  'const listen=http.Server.prototype.listen;',
- 'http.Server.prototype.listen=function (...args) { this.once("listening",()=>process.send({port:this.address().port})); return listen.apply(this,args); };',
+ 'http.Server.prototype.listen=function (port,host,callback) { this.once("listening",()=>process.send({port:this.address().port,requested:[port,host]})); return listen.call(this,0,"127.0.0.1",callback); };',
  'process.on("message", message=>{',
  ' if(message==="coverage") { fs.writeFileSync('+JSON.stringify(report)+',JSON.stringify(globalThis.__tilehavenCoverage__)); process.send({saved:true}); }',
  '});'
 ].join('\n'));
-const server=cp.fork('scripts/server.mjs',['--port','0','--host','127.0.0.1'],{cwd:stage,execArgv:['--require','./coverage-server.cjs'],stdio:['ignore','pipe','pipe','ipc']});
+const fork=args=>cp.fork('scripts/server.mjs',args,{cwd:stage,execArgv:['--require','./coverage-server.cjs'],stdio:['ignore','pipe','pipe','ipc']});
+let server=fork(['--port','0','--host','127.0.0.1']);
 let browser, errors=[];
 const serverMessage=predicate=>new Promise((resolve,reject)=>{
  const timeout=setTimeout(()=>{clean();reject(new Error('No server receipt'));},8000);
@@ -46,13 +48,14 @@ const serverMessage=predicate=>new Promise((resolve,reject)=>{
  server.on('message',message);server.on('exit',fail);
 });
 try{
-const {port}=await serverMessage(m=>m.port);
+const {port,requested}=await serverMessage(m=>m.port);A.deepEqual(requested,[0,'127.0.0.1']);
 const url='http://127.0.0.1:'+port;
 
 for(const name of ['/','/src/app.js','/app.json','/favicon.svg'])A.equal((await fetch(url+name)).status,200);
 A.equal((await fetch(url+'/does-not-exist')).status,404);
 const assets=await fetch(url+'/package.json');A.match(assets.headers.get('content-type'),/application\/json/);
-browser=await chromium.launch();
+const license=await fetch(url+'/LICENSE');A.equal(license.headers.get('content-type'),'application/octet-stream');A.match(await license.text(),/MIT License/);
+browser=await chromium.launch({args:['--mute-audio']});
 const page=await browser.newPage({viewport:{width:1300,height:950}}),checks=[];
 page.on('pageerror',e=>errors.push(e.message));page.setDefaultTimeout(4000);
 await page.route('**/*',r=>r.request().url().startsWith(url+'/')?r.continue():r.abort());
@@ -164,12 +167,147 @@ A.ok((await save()).layers.some(layer=>layer.id===activeId&&layer.name==='Keyboa
 combine(await page.evaluate(()=>window.__tilehavenCoverage__));
 checks.push('keyboard rectangle, picker and erase; hidden/locked layer guard; layer name validation');
 
+// Exercise browser shortcuts and edits that are not reached by the main raster suite.
+if(await id("modal").isVisible())await press("closeModal");
+await press('help');await canvas.evaluate(el=>el.dispatchEvent(new KeyboardEvent('keydown',{key:'g',bubbles:true})));
+await id('modalBody').click({position:{x:8,y:8}});A.equal(await id('modal').isVisible(),true);
+const dialogBox=await id('modal').boundingBox();
+await page.mouse.click(dialogBox.x-10,dialogBox.y-10);A.equal(await id('modal').isVisible(),false);
+await press('help');await id('modal').evaluate(el=>{
+ const r=el.getBoundingClientRect();
+ el.dispatchEvent(new MouseEvent('click',{bubbles:true,clientX:r.left+2,clientY:r.top+2}));
+});
+A.equal(await id('modal').isVisible(),true);await press('closeModal');
+await press('loadMeadow');A.equal(await id('newTemplate').inputValue(),'meadow');
+await id('newWidth').fill('3');await press('confirmAction');A.equal(await id('modal').isVisible(),true);
+await id('newWidth').fill('8');await id('newHeight').fill('3');await press('confirmAction');A.equal(await id('modal').isVisible(),true);
+await id('newHeight').fill('8');await id('newName').fill(' ');await press('confirmAction');
+A.equal(await id('mapName').inputValue(),'Untitled world');
+await id('mapName').fill(' ');await id('mapName').press('Tab');A.equal(await id('mapName').inputValue(),'Untitled world');
+await page.locator('[data-tool="paint"]').click();
+await id('mapName').fill('World');await id('mapName').press('e');
+A.equal(await page.locator('[data-tool="paint"]').getAttribute('aria-pressed'),'true');
+await id('mapName').fill('!!!');
+const [unnamed]=await Promise.all([page.waitForEvent('download'),page.keyboard.press('Control+s')]);
+A.equal(unnamed.suggestedFilename(),'tilehaven-map.tilehaven.json');A.equal(JSON.parse(fs.readFileSync(await unnamed.path())).name,'!!!');
+await canvas.focus();
+const [canvasSave]=await Promise.all([page.waitForEvent('download'),page.keyboard.press('Control+s')]);
+A.deepEqual(JSON.parse(fs.readFileSync(await canvasSave.path())),JSON.parse(fs.readFileSync(await unnamed.path())));
+await canvas.focus();await page.keyboard.press('Control+z');A.equal(await id('mapName').inputValue(),'Untitled world');
+await page.keyboard.press('Meta+Shift+z');A.equal(await id('mapName').inputValue(),'!!!');
+await page.keyboard.press('Meta+z');await page.keyboard.press('Control+y');A.equal(await id('mapName').inputValue(),'!!!');
+const grid=await id('gridToggle').getAttribute('aria-pressed');
+await page.keyboard.press('Control+g');A.equal(await id('gridToggle').getAttribute('aria-pressed'),grid);
+await page.keyboard.press('Alt+g');A.equal(await id('gridToggle').getAttribute('aria-pressed'),grid);
+await page.keyboard.press('g');A.notEqual(await id('gridToggle').getAttribute('aria-pressed'),grid);
+await page.locator('[data-layer]').last().click();
+const now=await save();A.notEqual(now.activeLayerId,activeId);
+await id('layerList').evaluate(el=>el.dispatchEvent(new MouseEvent('click',{bubbles:true})));
+A.equal((await save()).activeLayerId,now.activeLayerId);
+await press('openProject');await id('fileInput').evaluate(el=>el.dispatchEvent(new Event('change')));
+await id('fileInput').setInputFiles({name:'oversize.json',mimeType:'application/json',buffer:Buffer.alloc(2097153,32)});
+await page.waitForFunction(()=>document.querySelector('#toast').textContent.includes('2 MB'));
+A.equal(await id('mapName').inputValue(),'!!!');
+await press('exportProject');
+await page.evaluate(()=>{
+ window.normalToBlob=HTMLCanvasElement.prototype.toBlob;
+ HTMLCanvasElement.prototype.toBlob=function(cb){cb(null);};
+});
+await press('exportPng');await page.waitForFunction(()=>document.querySelector('#toast').textContent.includes('Could not encode PNG'));
+await press('exportTiled');await page.waitForFunction(()=>document.querySelector('#toast').textContent.includes('Export failed'));
+A.equal(await id('exportTiled').isEnabled(),true);
+await page.evaluate(()=>{HTMLCanvasElement.prototype.toBlob=window.normalToBlob;delete window.normalToBlob;});
+await press('closeModal');
+await id('opacity').evaluate(el=>el.dispatchEvent(new Event('change',{bubbles:true})));
+combine(await page.evaluate(()=>window.__tilehavenCoverage__));
+checks.push('keyboard undo, redo and save; modal dismissal; map input validation; import size limit and raster encode failures');
+
+// Pointer cancellation, shortcuts at history limits, and quotas use a fresh
+// map so their assertions are independent of the example map's painted cells.
+await press('newProject');await id('newWidth').fill('8');await id('newHeight').fill('8');await press('confirmAction');
+A.match(await text('tileCount'),/^0 placed$/);
+await canvas.focus();await page.keyboard.press('Control+z');await page.keyboard.press('Control+y');
+A.match(await text('tileCount'),/^0 placed$/);
+await page.keyboard.press('f');await page.keyboard.press('Space');
+A.match(await text('tileCount'),/^64 placed$/);
+await page.keyboard.press('Control+z');A.match(await text('tileCount'),/^0 placed$/);
+await page.keyboard.press('e');
+await page.locator('.tile-button').first().click();
+A.equal(await page.locator('[data-tool="paint"]').getAttribute('aria-pressed'),'true');
+await draw(0,0,[2,0]);await draw(0,0);
+A.match(await text('tileCount'),/^3 placed$/);
+await page.keyboard.press('e');await draw(0,0,[2,0]);
+A.match(await text('tileCount'),/^0 placed$/);
+await page.keyboard.press('b');
+const box=await canvas.boundingBox(), mouseX=box.x+box.width*.23, mouseY=box.y+box.height*.23;
+await page.mouse.move(mouseX,mouseY);await page.mouse.down();
+await page.keyboard.press('ArrowRight');
+await page.keyboard.press('e');await page.mouse.up();
+A.match(await text('tileCount'),/^0 placed$/);
+await page.keyboard.press('b');
+await page.mouse.move(mouseX,mouseY);await page.mouse.down();
+await page.keyboard.press('Escape');await page.mouse.up();
+A.match(await text('tileCount'),/^0 placed$/);
+await page.keyboard.press('r');await page.mouse.move(mouseX,mouseY);await page.mouse.down();
+await page.mouse.move(box.x+box.width*.36,box.y+box.height*.36);
+await page.mouse.move(box.x+box.width+10,box.y+box.height+10);
+await page.mouse.up();A.match(await text('tileCount'),/^4 placed$/);
+await canvas.evaluate(el=>{
+ const r=el.getBoundingClientRect();
+ el.dispatchEvent(new PointerEvent('pointerdown',{isPrimary:true,pointerId:90,clientX:r.left-5,clientY:r.top+10,bubbles:true}));
+ el.dispatchEvent(new PointerEvent('pointermove',{isPrimary:true,pointerId:90,clientX:r.left-5,clientY:r.top+10,bubbles:true}));
+ el.dispatchEvent(new PointerEvent('pointermove',{isPrimary:true,pointerId:90,clientX:r.left-5,clientY:r.top+10,bubbles:true}));
+});
+A.match(await text('tileCount'),/^4 placed$/);
+await page.keyboard.press('b');
+const currentLayer=(await save()).activeLayerId;
+await page.locator(`[data-lock="${currentLayer}"]`).click();
+await draw(7,7);
+A.match(await text('toast'),/Unlock the active layer/);A.match(await text('tileCount'),/^4 placed$/);
+await page.locator(`[data-lock="${currentLayer}"]`).click();
+const beforeQuota=await save();
+await page.evaluate(()=>{window.saveBeforeQuota=Storage.prototype.setItem;Storage.prototype.setItem=()=>{throw new DOMException('fixture quota','QuotaExceededError');};});
+try{
+ await draw(7,7);A.match(await text('tileCount'),/^5 placed$/);
+ A.match(await text('saveStatus'),/storage unavailable/);A.deepEqual(await save(),beforeQuota);
+}finally{
+ await page.evaluate(()=>{Storage.prototype.setItem=window.saveBeforeQuota;delete window.saveBeforeQuota;});
+}
+await press('addLayer');A.match(await text('saveStatus'),/Saved in this browser/);
+for(let i=0;i<4;i++)await press('addLayer');
+A.equal(await page.locator('.layer').count(),8);
+A.equal(await id('addLayer').isDisabled(),true);A.equal(await id('layerUp').isDisabled(),true);
+for(let i=0;i<7;i++){await press('deleteLayer');await press('confirmAction');}
+A.equal(await page.locator('.layer').count(),1);
+A.equal(await id('deleteLayer').isDisabled(),true);A.equal(await id('layerDown').isDisabled(),true);
+await canvas.focus();await page.keyboard.press('Control+z');
+A.equal(await page.locator('.layer').count(),2);
+await press('renameLayer');await id('layerNameInput').press('ArrowLeft');await press('cancelAction');
+A.equal(await id('modal').isVisible(),false);
+// Empty tile ID is an accepted public atlas draw input and should stay transparent.
+const alpha=await page.evaluate(async()=>{
+ const {drawTile}=await import('/src/tiles.js');
+ const c=document.createElement('canvas');c.width=c.height=32;
+ const ctx=c.getContext('2d');drawTile(ctx,0,0,0);
+ return ctx.getImageData(0,0,32,32).data.some(Boolean);
+});
+A.equal(alpha,false);
+combine(await page.evaluate(()=>window.__tilehavenCoverage__));
+checks.push('real pointer cancellation and bounds, keyboard fill, autosave quota recovery and layer constraints');
+
 const got=serverMessage(m=>m.saved);server.send('coverage');await got;
+combine(JSON.parse(fs.readFileSync(report,'utf8')));
+const closed=new Promise(resolve=>server.once('exit',resolve));server.kill();await closed;
+server=fork([]);
+const defaults=await serverMessage(m=>m.port);
+A.deepEqual(defaults.requested,[4173,'127.0.0.1']);
+const defaultReport=serverMessage(m=>m.saved);server.send('coverage');await defaultReport;
 combine(JSON.parse(fs.readFileSync(report,'utf8')));
 A.deepEqual(merge.files().sort(),sourceFiles.sort());
 A.deepEqual(errors,[]);
+if(process.argv[2])fs.writeFileSync(path.resolve(process.argv[2]),JSON.stringify(merge.toJSON()));
 const files=Object.fromEntries(sourceFiles.map(r=>[r,merge.fileCoverageFor(r).toSummary().toJSON()]));
-console.log(JSON.stringify({head,browser:browser.version(),scope:'all authored app, model, archive, tile atlas and HTTP server roots; generated JS, tests and packaging excluded',metrics:merge.getCoverageSummary().toJSON(),files,nodeTests:13,browserChecks,checks,missing:Object.fromEntries(sourceFiles.map(name=>{const v=merge.fileCoverageFor(name);return [name,Object.entries(v.branchMap).flatMap(([id,b])=>v.b[id].flatMap((n,k)=>n?[]:[{line:b.loc.start.line,type:b.type,alternative:k}]))];}))},null,2));
+console.log(JSON.stringify({head,browser:browser.version(),scope:'all authored app, model, archive, tile atlas and HTTP server roots; generated JS, tests and packaging excluded',metrics:merge.getCoverageSummary().toJSON(),files,nodeTests:passed,browserChecks,checks,missing:Object.fromEntries(sourceFiles.map(name=>{const v=merge.fileCoverageFor(name);return [name,Object.entries(v.branchMap).flatMap(([id,b])=>v.b[id].flatMap((n,k)=>n?[]:[{line:b.loc.start.line,type:b.type,alternative:k}]))];}))},null,2));
 }finally{await browser?.close();server.kill();}
 } finally { if(path.dirname(fs.realpathSync(qa))!==fs.realpathSync(os.tmpdir())||!path.basename(qa).startsWith("tilehaven-report-"))throw Error("Unexpected temporary coverage path");fs.rmSync(qa,{recursive:true,force:true}); }
 })().catch(e=>{console.error(e);process.exitCode=1;});
